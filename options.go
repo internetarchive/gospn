@@ -1,9 +1,9 @@
 package spn
 
 import (
+	"fmt"
 	"net/url"
 	"reflect"
-	"strconv"
 )
 
 type CaptureOptions struct {
@@ -59,28 +59,19 @@ type CaptureOptions struct {
 
 // converts CaptureOptions to url.Values
 func (opts CaptureOptions) Encode() url.Values {
-	urlValues := url.Values{}
-	typ := reflect.TypeOf(opts)
+	values := url.Values{}
 	val := reflect.ValueOf(opts)
-	for i := 0; i < typ.NumField(); i++ {
-		field := typ.Field(i)
-		value := val.Field(i)
-		if value.Kind() == reflect.Bool {
-			if value.Bool() {
-				urlValues.Add(field.Tag.Get("spn"), "1")
-			}
-		} else if value.Kind() == reflect.String {
-			if value.String() != "" {
-				urlValues.Add(field.Tag.Get("spn"), value.String())
-			}
-		} else if value.Kind() == reflect.Int {
-			if value.Int() != 0 {
-				urlValues.Add(field.Tag.Get("spn"), strconv.FormatInt(value.Int(), 10))
-			}
+	for i := range val.NumField() {
+		field := val.Field(i)
+		if field.IsZero() {
+			continue // unset options are left to SPN's defaults
+		}
+		key := val.Type().Field(i).Tag.Get("spn")
+		if field.Kind() == reflect.Bool {
+			values.Set(key, "1")
 		} else {
-			panic("Unknown field type")
+			values.Set(key, fmt.Sprint(field.Interface()))
 		}
 	}
-
-	return urlValues
+	return values
 }

@@ -2,9 +2,7 @@ package spn
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
 	"time"
 )
 
@@ -16,11 +14,9 @@ type UserStatus struct {
 	Processing         int `json:"processing"`
 }
 
+// Update overwrites to with from.
 func (to *UserStatus) Update(from UserStatus) {
-	to.DailyCaptures = from.DailyCaptures
-	to.DailyCapturesLimit = from.DailyCapturesLimit
-	to.Available = from.Available
-	to.Processing = from.Processing
+	*to = from
 }
 
 // CaptureStatus represent the date returned by the /save/status/{job_id} endpoint
@@ -38,77 +34,29 @@ type CaptureStatus struct {
 }
 
 // GetCaptureStatus retrieve the informations about a SPN job
-func (c Connector) GetCaptureStatus(jobID string) (captureStatus CaptureStatus, err error) {
-	// Build request
-	req, err := http.NewRequest("GET", "https://web.archive.org/save/status/"+jobID, nil)
-	if err != nil {
+func (c Connector) GetCaptureStatus(jobID string) (CaptureStatus, error) {
+	var captureStatus CaptureStatus
+	if err := c.getJSON(context.Background(), "/status/"+jobID, &captureStatus); err != nil {
 		return captureStatus, err
 	}
-
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Authorization", "LOW "+c.AccessKey+":"+c.SecretKey)
-	req.Header.Set("User-Agent", userAgent)
-
-	// Execute request
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return captureStatus, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return captureStatus, fmt.Errorf("SPN GetCaptureStatus failed with status code %d", resp.StatusCode)
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&captureStatus); err != nil {
-		return captureStatus, fmt.Errorf("Failed to unmarshal JSON: %s", err)
-	}
-
 	if captureStatus.Outlinks == nil {
 		captureStatus.Outlinks = []string{""}
 	}
-
 	if captureStatus.Resources == nil {
 		captureStatus.Resources = []string{""}
 	}
-
 	return captureStatus, nil
 }
 
 // GetUserStatus retrieve the user status for a given SPN account
-func (c Connector) GetUserStatus() (userStatus UserStatus, err error) {
+func (c Connector) GetUserStatus() (UserStatus, error) {
 	return c.getUserStatus(context.Background())
 }
 
-func (c Connector) getUserStatus(ctx context.Context) (userStatus UserStatus, err error) {
-	// Build request
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://web.archive.org/save/status/user", nil)
-	if err != nil {
-		return userStatus, err
-	}
-
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Authorization", "LOW "+c.AccessKey+":"+c.SecretKey)
-	req.Header.Set("User-Agent", userAgent)
-
-	// Execute request
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return userStatus, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return userStatus, fmt.Errorf("SPN GetUserStatus failed with status code %d", resp.StatusCode)
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&userStatus); err != nil {
-		return userStatus, fmt.Errorf("Failed to unmarshal JSON: %s", err)
-	}
-
-	return userStatus, nil
+func (c Connector) getUserStatus(ctx context.Context) (UserStatus, error) {
+	var userStatus UserStatus
+	err := c.getJSON(ctx, "/status/user", &userStatus)
+	return userStatus, err
 }
 
 // sleepCtx sleeps for d, or until ctx is done. It returns false if ctx is done.
@@ -171,11 +119,9 @@ func (c *Connector) cachedUserStatusFetcher() {
 
 		logger.Debug("User status fetched", "status", userStatus)
 		s.mu.Lock()
-		s.status.Update(userStatus)
+		s.status = userStatus
 		s.lastErr = nil
-		snapshot := s.status
 		s.mu.Unlock()
-		logger.Debug("cachedStatus updated", "cachedStatus", snapshot)
 	}
 }
 
