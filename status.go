@@ -1,6 +1,7 @@
 package spn
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -77,9 +78,12 @@ func (c Connector) GetCaptureStatus(jobID string) (captureStatus CaptureStatus, 
 
 // GetUserStatus retrieve the user status for a given SPN account
 func (c Connector) GetUserStatus() (userStatus UserStatus, err error) {
+	return c.getUserStatus(context.Background())
+}
 
+func (c Connector) getUserStatus(ctx context.Context) (userStatus UserStatus, err error) {
 	// Build request
-	req, err := http.NewRequest("GET", "https://web.archive.org/save/status/user", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://web.archive.org/save/status/user", nil)
 	if err != nil {
 		return userStatus, err
 	}
@@ -107,23 +111,37 @@ func (c Connector) GetUserStatus() (userStatus UserStatus, err error) {
 	return userStatus, nil
 }
 
-// Refresh the cached user status in the background
+// sleepCtx sleeps for d, or until ctx is done. It returns false if ctx is done.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// Refresh the cached user status in the background, until Close is called
 func (c *Connector) cachedUserStatusFetcher() {
+	s := c.state
+	defer close(s.stopped)
 	logger.Debug("Starting cachedUserStatusFetcher")
 	defer logger.Debug("cachedUserStatusFetcher exited")
 	lastFetch := time.Unix(0, 0)
 	for {
-		select {
-		case <-c.cachedStatusFetcherIntr:
+		if s.ctx.Err() != nil {
 			return
-		default:
 		}
 
-		c.cachedStatusMu.Lock()
-		skip := time.Since(lastFetch) < time.Second*10 && c.cachedStatus.Available > 2
-		c.cachedStatusMu.Unlock()
+		s.mu.Lock()
+		skip := time.Since(lastFetch) < time.Second*10 && s.status.Available > 2
+		s.mu.Unlock()
 		if skip {
-			time.Sleep(time.Second)
+			if !sleepCtx(s.ctx, time.Second) {
+				return
+			}
 			continue
 		}
 
@@ -131,40 +149,72 @@ func (c *Connector) cachedUserStatusFetcher() {
 		wait := time.Second*2 - time.Since(lastFetch)
 		if wait > 0 {
 			logger.Debug("Waiting before fetching user status", "wait", wait)
-			time.Sleep(wait)
+			if !sleepCtx(s.ctx, wait) {
+				return
+			}
 		}
 
 		logger.Debug("Fetching user status")
 
 		lastFetch = time.Now()
-		userStatus, err := c.GetUserStatus()
+		userStatus, err := c.getUserStatus(s.ctx)
 		if err != nil {
+			if s.ctx.Err() != nil {
+				return
+			}
 			logger.Error("Failed to fetch user status", "error", err)
+			s.mu.Lock()
+			s.lastErr = err
+			s.mu.Unlock()
 			continue
 		}
 
 		logger.Debug("User status fetched", "status", userStatus)
-		c.cachedStatusMu.Lock()
-		c.cachedStatus.Update(userStatus)
-		c.cachedStatusMu.Unlock()
-		logger.Debug("cachedStatus updated", "cachedStatus", c.cachedStatus)
+		s.mu.Lock()
+		s.status.Update(userStatus)
+		s.lastErr = nil
+		snapshot := s.status
+		s.mu.Unlock()
+		logger.Debug("cachedStatus updated", "cachedStatus", snapshot)
 	}
 }
 
-// Wait until a capture slot is available
+// GetAvailableCaptureSlot waits until a capture slot is available and reserves it.
+// It returns an error instead of waiting when the Connector is closed, when the
+// most recent user status fetch failed, or when the daily capture limit is reached.
 func (c Connector) GetAvailableCaptureSlot() (err error) {
+	s := c.state
+	if s == nil {
+		return errNotInitialized
+	}
 	for {
-		c.cachedStatusMu.Lock()
-		if c.cachedStatus.Available > 0 {
-			c.cachedStatus.Available--
-			c.cachedStatus.Processing++
-			c.cachedStatusMu.Unlock()
-			logger.Debug("AwaitAvailableSlot return", "cachedStatus", c.cachedStatus)
+		if s.ctx.Err() != nil {
+			return ErrClosed
+		}
+
+		s.mu.Lock()
+		if s.status.Available > 0 {
+			s.status.Available--
+			s.status.Processing++
+			snapshot := s.status
+			s.mu.Unlock()
+			logger.Debug("AwaitAvailableSlot return", "cachedStatus", snapshot)
 			return nil
 		}
-		c.cachedStatusMu.Unlock()
+		lastErr := s.lastErr
+		limitReached := s.status.DailyCapturesLimit > 0 && s.status.DailyCaptures >= s.status.DailyCapturesLimit
+		s.mu.Unlock()
+
+		if lastErr != nil {
+			return fmt.Errorf("spn: no capture slot available, user status fetch failed: %w", lastErr)
+		}
+		if limitReached {
+			return ErrDailyLimitReached
+		}
 
 		logger.Debug("AwaitAvailableSlot waiting")
-		time.Sleep(time.Second)
+		if !sleepCtx(s.ctx, time.Second) {
+			return ErrClosed
+		}
 	}
 }

@@ -12,7 +12,9 @@ import (
 // and return the response. Options for the capture can be specified
 // when calling the method
 func (c Connector) Capture(URL string, options CaptureOptions) (captureResponse CaptureResponse, err error) {
-	c.GetAvailableCaptureSlot()
+	if err := c.GetAvailableCaptureSlot(); err != nil {
+		return captureResponse, err
+	}
 
 	// Build request
 	urlValues := options.Encode()
