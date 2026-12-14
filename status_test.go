@@ -279,3 +279,33 @@ func TestCloseInterruptsInFlightFetch(t *testing.T) {
 
 	withTimeout(t, 5*time.Second, c.Close)
 }
+
+func TestCapture(t *testing.T) {
+	c := newFetchingConnector(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/save/status/user" {
+			json.NewEncoder(w).Encode(UserStatus{DailyCapturesLimit: 100, Available: 5})
+			return
+		}
+		if r.Method != "POST" || r.URL.Path != "/save" {
+			t.Errorf("Unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		if ct := r.Header.Get("Content-Type"); ct != "application/x-www-form-urlencoded" {
+			t.Errorf("Unexpected Content-Type: %s", ct)
+		}
+		if r.FormValue("url") != "https://example.com" || r.FormValue("capture_all") != "1" {
+			t.Errorf("Unexpected form: %v", r.Form)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(CaptureResponse{URL: "https://example.com", JobID: "JOB123"})
+	})
+
+	withTimeout(t, 5*time.Second, func() {
+		resp, err := c.Capture("https://example.com", CaptureOptions{CaptureAll: true})
+		if err != nil {
+			t.Fatalf("Unexpected error: %s", err)
+		}
+		if resp.JobID != "JOB123" {
+			t.Errorf("Unexpected response: %+v", resp)
+		}
+	})
+}
