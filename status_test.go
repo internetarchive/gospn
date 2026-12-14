@@ -1,12 +1,14 @@
 package spn
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"sync"
 	"testing"
+	"time"
 )
 
 // rewriteTransport redirects every request to the given test server,
@@ -141,18 +143,139 @@ func TestGetUserStatusNonOK(t *testing.T) {
 }
 
 func TestGetAvailableCaptureSlot(t *testing.T) {
-	c := Connector{
-		cachedStatus:   &UserStatus{Available: 1},
-		cachedStatusMu: &sync.Mutex{},
-	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := Connector{state: &sharedState{
+		status: UserStatus{Available: 1},
+		ctx:    ctx,
+		cancel: cancel,
+	}}
 
 	if err := c.GetAvailableCaptureSlot(); err != nil {
 		t.Fatalf("Unexpected error: %s", err)
 	}
-	if c.cachedStatus.Available != 0 {
-		t.Errorf("Expected Available to be 0, got %d", c.cachedStatus.Available)
+	if c.state.status.Available != 0 {
+		t.Errorf("Expected Available to be 0, got %d", c.state.status.Available)
 	}
-	if c.cachedStatus.Processing != 1 {
-		t.Errorf("Expected Processing to be 1, got %d", c.cachedStatus.Processing)
+	if c.state.status.Processing != 1 {
+		t.Errorf("Expected Processing to be 1, got %d", c.state.status.Processing)
 	}
+}
+
+func TestGetAvailableCaptureSlotNotInitialized(t *testing.T) {
+	if err := (Connector{}).GetAvailableCaptureSlot(); err == nil {
+		t.Fatal("Expected an error for a Connector not created with Init, got nil")
+	}
+}
+
+// newFetchingConnector returns a Connector with a running status fetcher
+// whose requests all go to handler.
+func newFetchingConnector(t *testing.T, handler http.HandlerFunc) Connector {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+
+	target, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("failed to parse test server URL: %s", err)
+	}
+
+	c := newConnector("AK", "SK", &http.Client{Transport: &rewriteTransport{target: target}})
+	t.Cleanup(c.Close)
+	return c
+}
+
+// withTimeout fails the test if f does not return within d.
+func withTimeout(t *testing.T, d time.Duration, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Fatalf("timed out after %s", d)
+	}
+}
+
+func TestGetAvailableCaptureSlotFromFetcher(t *testing.T) {
+	c := newFetchingConnector(t, func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(UserStatus{DailyCapturesLimit: 100, Available: 5})
+	})
+
+	withTimeout(t, 5*time.Second, func() {
+		if err := c.GetAvailableCaptureSlot(); err != nil {
+			t.Errorf("Unexpected error: %s", err)
+		}
+	})
+}
+
+func TestGetAvailableCaptureSlotFetchError(t *testing.T) {
+	c := newFetchingConnector(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+
+	withTimeout(t, 5*time.Second, func() {
+		if err := c.GetAvailableCaptureSlot(); err == nil {
+			t.Error("Expected an error when the status fetch fails, got nil")
+		}
+	})
+}
+
+func TestGetAvailableCaptureSlotDailyLimit(t *testing.T) {
+	c := newFetchingConnector(t, func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(UserStatus{DailyCaptures: 100, DailyCapturesLimit: 100})
+	})
+
+	withTimeout(t, 5*time.Second, func() {
+		if err := c.GetAvailableCaptureSlot(); !errors.Is(err, ErrDailyLimitReached) {
+			t.Errorf("Expected ErrDailyLimitReached, got %v", err)
+		}
+	})
+}
+
+func TestCloseUnblocksWaiters(t *testing.T) {
+	c := newFetchingConnector(t, func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(UserStatus{DailyCapturesLimit: 100, Processing: 5})
+	})
+
+	errs := make(chan error, 1)
+	go func() { errs <- c.GetAvailableCaptureSlot() }()
+	time.Sleep(100 * time.Millisecond)
+
+	withTimeout(t, 5*time.Second, func() {
+		c.Close()
+		if err := <-errs; !errors.Is(err, ErrClosed) {
+			t.Errorf("Expected ErrClosed, got %v", err)
+		}
+	})
+}
+
+func TestCloseTwice(t *testing.T) {
+	c := newFetchingConnector(t, func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(UserStatus{Available: 5})
+	})
+
+	withTimeout(t, 5*time.Second, func() {
+		c.Close()
+		c.Close()
+		copied := c
+		copied.Close()
+	})
+}
+
+func TestCloseInterruptsInFlightFetch(t *testing.T) {
+	release := make(chan struct{})
+	c := newFetchingConnector(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	defer close(release)
+	time.Sleep(100 * time.Millisecond) // let the fetcher start its request
+
+	withTimeout(t, 5*time.Second, c.Close)
 }
