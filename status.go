@@ -3,6 +3,7 @@ package spn
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -12,6 +13,24 @@ type UserStatus struct {
 	DailyCapturesLimit int `json:"daily_captures_limit"`
 	Available          int `json:"available"`
 	Processing         int `json:"processing"`
+
+	// Status and StatusExt are only set on error, e.g. Status "error" and
+	// StatusExt "error:blocked-user" when the account is blocked.
+	Status    string `json:"status,omitempty"`
+	StatusExt string `json:"status_ext,omitempty"`
+}
+
+// blockedStatusExts are the status_ext values of a user status that mean
+// the account or its IP is blocked from using SPN.
+var blockedStatusExts = []string{"error:blocked-user", "error:blocked-client-ip"}
+
+// blockedErr returns an error wrapping ErrUserBlocked if the user status says
+// the account or its IP is blocked, and nil otherwise.
+func (us UserStatus) blockedErr() error {
+	if us.Status == "error" && slices.Contains(blockedStatusExts, us.StatusExt) {
+		return fmt.Errorf("%w (%s)", ErrUserBlocked, us.StatusExt)
+	}
+	return nil
 }
 
 // Update overwrites to with from.
@@ -93,8 +112,8 @@ func (c *Connector) cachedUserStatusFetcher() {
 			continue
 		}
 
-		// Make sure we don't fetch the status too often (< 2s)
-		wait := time.Second*2 - time.Since(lastFetch)
+		// Make sure we don't fetch the status too often (< 6s)
+		wait := time.Second*6 - time.Since(lastFetch)
 		if wait > 0 {
 			logger.Debug("Waiting before fetching user status", "wait", wait)
 			if !sleepCtx(s.ctx, wait) {
@@ -121,13 +140,15 @@ func (c *Connector) cachedUserStatusFetcher() {
 		s.mu.Lock()
 		s.status = userStatus
 		s.lastErr = nil
+		s.blocked = userStatus.blockedErr()
 		s.mu.Unlock()
 	}
 }
 
 // GetAvailableCaptureSlot waits until a capture slot is available and reserves it.
 // It returns an error instead of waiting when the Connector is closed, when the
-// most recent user status fetch failed, or when the daily capture limit is reached.
+// account or its IP is blocked (ErrUserBlocked), when the most recent user
+// status fetch failed, or when the daily capture limit is reached.
 func (c Connector) GetAvailableCaptureSlot() (err error) {
 	s := c.state
 	if s == nil {
@@ -139,6 +160,10 @@ func (c Connector) GetAvailableCaptureSlot() (err error) {
 		}
 
 		s.mu.Lock()
+		if blocked := s.blocked; blocked != nil {
+			s.mu.Unlock()
+			return blocked
+		}
 		if s.status.Available > 0 {
 			s.status.Available--
 			s.status.Processing++

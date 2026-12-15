@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -234,6 +235,44 @@ func TestGetAvailableCaptureSlotDailyLimit(t *testing.T) {
 			t.Errorf("Expected ErrDailyLimitReached, got %v", err)
 		}
 	})
+}
+
+func TestGetAvailableCaptureSlotBlocked(t *testing.T) {
+	for _, statusExt := range []string{"error:blocked-user", "error:blocked-client-ip"} {
+		t.Run(statusExt, func(t *testing.T) {
+			c := newFetchingConnector(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte(`{"status": "error", "status_ext": "` + statusExt + `", "message": "blocked"}`))
+			})
+
+			withTimeout(t, 5*time.Second, func() {
+				err := c.GetAvailableCaptureSlot()
+				if !errors.Is(err, ErrUserBlocked) {
+					t.Errorf("Expected ErrUserBlocked, got %v", err)
+				}
+				if err != nil && !strings.Contains(err.Error(), statusExt) {
+					t.Errorf("Expected error to mention %q, got %q", statusExt, err)
+				}
+			})
+		})
+	}
+}
+
+func TestUserStatusBlockedErr(t *testing.T) {
+	tests := []struct {
+		status  UserStatus
+		blocked bool
+	}{
+		{UserStatus{Available: 5}, false},
+		{UserStatus{Status: "error", StatusExt: "error:blocked-user"}, true},
+		{UserStatus{Status: "error", StatusExt: "error:blocked-client-ip"}, true},
+		{UserStatus{Status: "error", StatusExt: "error:job-failed"}, false},
+		{UserStatus{StatusExt: "error:blocked-user"}, false},
+	}
+	for _, tt := range tests {
+		if got := tt.status.blockedErr() != nil; got != tt.blocked {
+			t.Errorf("%+v: expected blocked=%v, got %v", tt.status, tt.blocked, got)
+		}
+	}
 }
 
 func TestCloseUnblocksWaiters(t *testing.T) {

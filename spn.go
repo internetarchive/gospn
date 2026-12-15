@@ -22,6 +22,11 @@ var ErrClosed = errors.New("spn: connector closed")
 // ErrDailyLimitReached is returned when the account has used all of its daily captures.
 var ErrDailyLimitReached = errors.New("spn: daily capture limit reached")
 
+// ErrUserBlocked is returned when SPN reports that the account or its IP is
+// blocked (status_ext "error:blocked-user" or "error:blocked-client-ip").
+// Retrying will not help.
+var ErrUserBlocked = errors.New("spn: user is blocked")
+
 // errNotInitialized is returned when a Connector that was not created with Init
 // is used for something that needs the background status fetcher.
 var errNotInitialized = errors.New("spn: connector not created with Init")
@@ -37,9 +42,10 @@ type Connector struct {
 // sharedState holds the cached user status and the lifecycle of the
 // background fetcher. It is shared by all copies of a Connector.
 type sharedState struct {
-	mu      sync.Mutex // protects status and lastErr
+	mu      sync.Mutex // protects status, lastErr and blocked
 	status  UserStatus
 	lastErr error // error from the most recent status fetch, nil if it succeeded
+	blocked error // wraps ErrUserBlocked if the most recent status says so, else nil
 
 	ctx       context.Context // cancelled by Close
 	cancel    context.CancelFunc
